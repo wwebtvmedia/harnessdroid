@@ -7,6 +7,7 @@ import com.ai.harnessdroid.llm.LLMClient
 import com.ai.harnessdroid.tools.ToolRegistry
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.LinkedBlockingQueue
@@ -56,6 +57,7 @@ open class PythonEngine(
     @Volatile private var booting = false
     @Volatile private var lastHeapKb = 0
     @Volatile private var lastHeapSource = ""
+    @Volatile private var lastSyncedToolsSource: String? = null
     private var hardRestarts = 0
 
     open val sandboxDir: File
@@ -95,6 +97,7 @@ open class PythonEngine(
             }
             lastHeapKb = PythonSettings.effectiveHeapKb(contextTokens)
             lastHeapSource = PythonSettings.heapSource(contextTokens)
+            MicropythonBridge.maxToolResultChars = PythonSettings.effectiveVmToolResultChars(lastHeapKb)
             forensicLogger.logEvent("PYTHON_START", "heap_kb=$lastHeapKb ($lastHeapSource)")
 
             spawnVmThread()
@@ -107,6 +110,13 @@ open class PythonEngine(
                 return false
             }
             booted = true
+            // Pre-import the generated Python Code Mode `tools` module if present,
+            // so plans can call `tools.<name>(...)` even without an explicit import.
+            if (File(sandboxDir, PythonCodeMode.TOOLS_MODULE_FILE).isFile) {
+                submit {
+                    MicropythonNative.nativeExec("import tools".toByteArray(Charsets.UTF_8), 2000)
+                }
+            }
             return true
         } finally {
             booting = false
@@ -128,14 +138,53 @@ open class PythonEngine(
             retireThread()
         }
         if (wipe) {
+            lastSyncedToolsSource = null
             sandboxDir.listFiles()?.forEach { it.deleteRecursively() }
             forensicLogger.logEvent("PYTHON_PURGED", "sandbox wiped")
         }
     }
 
     fun wipeSandbox() {
+        lastSyncedToolsSource = null
         sandboxDir.listFiles()?.forEach { it.deleteRecursively() }
         forensicLogger.logEvent("PYTHON_PURGED", "sandbox wiped")
+    }
+
+    /**
+     * Writes (or refreshes) the auto-generated `tools.py` Python Code Mode
+     * module inside [sandboxDir] from the discovered ToolRegistry/MCP schemas.
+     * If the VM is already booted, hot-reloads `tools` in `__main__` so plans
+     * immediately see newly discovered tools.
+     */
+    @Synchronized
+    open fun syncToolsModule(toolsArray: JSONArray) {
+        val dir = try {
+            sandboxDir
+        } catch (_: NullPointerException) {
+            return
+        }
+        val source = PythonCodeMode.generateRuntimeModule(toolsArray)
+        val target = File(dir, PythonCodeMode.TOOLS_MODULE_FILE)
+        if (source == lastSyncedToolsSource && target.isFile) return
+        try {
+            dir.mkdirs()
+            target.writeText(source)
+            lastSyncedToolsSource = source
+            forensicLogger.logEvent(
+                "PYTHON_TOOLS_SYNC",
+                "tools=${toolsArray.length()} module_chars=${source.length}"
+            )
+            if (booted) {
+                submit {
+                    MicropythonNative.nativeExec(
+                        "import sys\nsys.modules.pop('tools', None)\nimport tools".toByteArray(Charsets.UTF_8),
+                        2000
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "failed to sync ${PythonCodeMode.TOOLS_MODULE_FILE}: ${e.message}")
+        }
     }
 
     /** VM status for the UI dialog; null when not booted. */

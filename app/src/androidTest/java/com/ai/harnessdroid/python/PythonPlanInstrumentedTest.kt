@@ -178,4 +178,30 @@ class PythonPlanInstrumentedTest {
             sandboxRoot.listFiles()?.all { it.isHidden } ?: true
         )
     }
+
+    @Test
+    fun pythonCodeModeToolsModuleWorksOnDevice() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val registry = ToolRegistry(context, null).also { it.pythonEngine = engine }
+        registry.discoverAndBindTools()
+
+        // tools.py must exist in sandbox and be hot-reloaded into the booted VM.
+        assertTrue("tools.py must be synced on device", sandboxFile("/tools.py").exists())
+
+        val r = engine.exec(
+            "info = tools.get_os_info()\n" +
+                "found = tools.search_tools('os')\n" +
+                "desc = tools.describe_tool('list_installed_apps')\n" +
+                "apps = tools.list_installed_apps(limit=3)\n" +
+                "print('OS:', info.get('result', info))\n" +
+                "print('FOUND:', len(found))\n" +
+                "print('HAS_LIMIT:', 'limit' in desc.get('params', {}))\n" +
+                "print('APPS_OK:', isinstance(apps, dict))"
+        )
+        assertTrue("Python Code Mode exec failed: ${r.error}", r.ok)
+        assertTrue("Expected Android OS info, got: ${r.output}", r.output.contains("Android"))
+        assertTrue("Expected search_tools match, got: ${r.output}", !r.output.contains("FOUND: 0"))
+        assertTrue("Expected describe_tool params, got: ${r.output}", r.output.contains("HAS_LIMIT: True"))
+        assertTrue("Expected dict result from apps, got: ${r.output}", r.output.contains("APPS_OK: True"))
+    }
 }

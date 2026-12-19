@@ -126,6 +126,50 @@ open class LLMClient(private val context: Context?) {
         generateWithSettings(prompt, settings)
     }
 
+    /**
+     * Generates text with an explicit token budget ([nPredict]). On local
+     * LLMProvider v2.0+ (RustingStrata) this uses `generateTextStreamWithParams`
+     * with deterministic decoding (`temperature=0`) so FSM steps never waste
+     * time generating 512 tokens; falls back cleanly to [generateText] for
+     * custom HTTP endpoints or older providers (and mock subclasses in tests).
+     */
+    open suspend fun generateText(prompt: String, nPredict: Int): String =
+        generateText(prompt, nPredict = nPredict, temperature = 0.0f)
+
+    /**
+     * Generates text with an explicit token budget ([nPredict]) and sampling
+     * [temperature]. On local LLMProvider v2.0+ (RustingStrata) this uses
+     * `generateTextStreamWithParams`; falls back cleanly to [generateText] for
+     * custom HTTP endpoints or older providers (and mock subclasses in tests).
+     */
+    open suspend fun generateText(prompt: String, nPredict: Int, temperature: Float): String = withContext(Dispatchers.IO) {
+        val settings = context?.let { LLMConfigManager(it) }?.let { customSettings(it) }
+        if (context == null || settings != null) {
+            generateText(prompt)
+        } else {
+            generateViaLocal(prompt, nPredict = nPredict.coerceIn(1, 512), temperature = temperature)
+        }
+    }
+
+    /** Returns RustingStrata v2.0 JSON telemetry when available, or null. */
+    suspend fun getEngineMetricsJson(): String? = withContext(Dispatchers.IO) {
+        val settings = context?.let { LLMConfigManager(it) }?.let { customSettings(it) }
+        if (settings != null) return@withContext null
+        try {
+            getService().engineMetricsJson
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Best-effort cancel of any in-flight generation on the local provider. */
+    fun stopLocalGeneration() {
+        try {
+            llmService?.stopGeneration()
+        } catch (_: Exception) {
+        }
+    }
+
     /** Context window (tokens) when the remote value is unknown; safe lower bound. */
     private val DEFAULT_CONTEXT_TOKENS = 2048
     /** Ollama's num_ctx default when the Modelfile does not set one explicitly. */
@@ -290,11 +334,22 @@ open class LLMClient(private val context: Context?) {
 
     /** Bound on one local-provider generation: without it a wedged provider
      *  (model still loading, OOM, dead service) hangs the fallback path — and
-     *  therefore the agent loop — forever. */
-    private val LOCAL_GENERATION_TIMEOUT_MS = 180_000L
+     *  therefore the agent loop — forever. Matches the remote HTTP read timeout. */
+    private val LOCAL_GENERATION_TIMEOUT_MS = 240_000L
+
+    /** Cached support flag for LLMProvider v2.0's generateTextStreamWithParams. */
+    @Volatile
+    private var supportsLocalParamsApi: Boolean? = null
 
     /** Generation through the local Tree4Five binder service. */
-    internal open suspend fun generateViaLocal(prompt: String): String {
+    internal open suspend fun generateViaLocal(prompt: String): String =
+        generateViaLocal(prompt, nPredict = 512)
+
+    internal suspend fun generateViaLocal(
+        prompt: String,
+        nPredict: Int,
+        temperature: Float = 0.0f
+    ): String {
         val service = getService()
         return try {
             withTimeout(LOCAL_GENERATION_TIMEOUT_MS) {
@@ -308,10 +363,35 @@ open class LLMClient(private val context: Context?) {
                         }
                     }
                     try {
-                        service.generateTextStream(prompt, callback)
+                        val useParams = supportsLocalParamsApi != false
+                        if (useParams) {
+                            try {
+                                service.generateTextStreamWithParams(
+                                    prompt,
+                                    nPredict.coerceIn(1, 512),
+                                    temperature.coerceIn(0.0f, 1.5f),
+                                    40,
+                                    0.95f,
+                                    1.10f,
+                                    true,
+                                    callback
+                                )
+                                supportsLocalParamsApi = true
+                            } catch (e: Exception) {
+                                // Older provider (< v2.0) does not implement this transaction.
+                                supportsLocalParamsApi = false
+                                service.generateTextStream(prompt, callback)
+                            }
+                        } else {
+                            service.generateTextStream(prompt, callback)
+                        }
                         continuation.invokeOnCancellation {
-                            // Keep the callback referenced so the provider's
-                            // binder thread never dereferences a collected peer.
+                            // Stop the provider's single-threaded worker so a cancelled or
+                            // timed-out request never stalls the next turn or test run.
+                            try {
+                                service.stopGeneration()
+                            } catch (_: Exception) {
+                            }
                         }
                     } catch (e: Exception) {
                         if (continuation.isActive) {
@@ -321,6 +401,10 @@ open class LLMClient(private val context: Context?) {
                 }
             }
         } catch (e: TimeoutCancellationException) {
+            try {
+                service.stopGeneration()
+            } catch (_: Exception) {
+            }
             // Re-throw as a plain failure: callers (generateWithSettings, tests)
             // must treat it like any other provider error, not a coroutine teardown.
             throw java.util.concurrent.TimeoutException(

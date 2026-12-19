@@ -301,7 +301,7 @@ open class ToolRegistry(
         val runPythonPlanTool = """
             {
                 "name": "run_python_plan",
-                "description": "Run a small Python program inside the sandboxed MicroPython VM. Use it for calculations, text/data processing, file notes inside the VM, or scheduled background work. Available: print, json, open(), os, time, asyncio, call_tool(name, args) to call other tools. Long programs: write them with mode='save' then mode='append' before mode='run'.",
+                "description": "Run Python in the sandboxed MicroPython VM (Code Mode) for loops, filtering, calculations, or chained calls via tools.<name>(...). Only print() output is returned.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -449,6 +449,7 @@ open class ToolRegistry(
             }
         }
         
+        pythonEngine?.syncToolsModule(allSchemas)
         return@withContext allSchemas.toString(2)
     }
 
@@ -506,17 +507,33 @@ open class ToolRegistry(
      * before being handed back to the LLM.
      */
     open suspend fun executeTool(toolName: String, jsonArgs: String): String =
-        enforceToolResultLimit(toolName, executeToolInternal(toolName, jsonArgs))
+        enforceToolResultLimit(toolName, executeToolInternal(toolName, jsonArgs), MAX_TOOL_RESULT_CHARS)
 
     /**
-     * Caps a tool result at MAX_TOOL_RESULT_CHARS. Prefer surgical truncation of the
-     * largest string member (the payload stays valid JSON); fall back to a hard cut.
-     * Either way an explicit note tells the small LLM the output was cut.
+     * Entry used by the embedded MicroPython VM bridge: applies a heap-bounded
+     * [maxResultChars] cap so Python Code Mode can inspect and filter larger
+     * payloads before printing a compact answer back to the LLM.
      */
-    internal fun enforceToolResultLimit(toolName: String, resultJson: String): String {
+    open suspend fun executeToolForVm(
+        toolName: String,
+        jsonArgs: String,
+        maxResultChars: Int = MAX_TOOL_RESULT_CHARS
+    ): String = enforceToolResultLimit(toolName, executeToolInternal(toolName, jsonArgs), maxResultChars)
+
+    /**
+     * Caps a tool result at [maxChars] (defaults to MAX_TOOL_RESULT_CHARS).
+     * Prefer surgical truncation of the largest string member (the payload stays
+     * valid JSON); fall back to a hard cut. Either way an explicit note tells the
+     * caller the output was cut.
+     */
+    internal fun enforceToolResultLimit(
+        toolName: String,
+        resultJson: String,
+        maxChars: Int = MAX_TOOL_RESULT_CHARS
+    ): String {
         val total = resultJson.length
-        if (total <= MAX_TOOL_RESULT_CHARS) return resultJson
-        val note = "[Output truncated: $MAX_TOOL_RESULT_CHARS of $total characters shown. " +
+        if (total <= maxChars) return resultJson
+        val note = "[Output truncated: $maxChars of $total characters shown. " +
             "Refine what you asked for (narrower capability, a specific element) or paginate with offset/limit instead of re-running the same call.]"
         try {
             val obj = JSONObject(resultJson)
@@ -531,18 +548,18 @@ open class ToolRegistry(
             }
             if (bigKey != null && bigLen > 400) {
                 // Margin for JSON escaping (newlines inflate) and the added fields.
-                val keep = (MAX_TOOL_RESULT_CHARS - note.length - 200).coerceAtLeast(200)
+                val keep = (maxChars - note.length - 200).coerceAtLeast(200)
                 obj.put(bigKey, obj.getString(bigKey).take(keep) + "…")
                 obj.put("truncated", true)
                 obj.put("truncation_note", note)
                 val out = obj.toString()
-                return if (out.length <= MAX_TOOL_RESULT_CHARS + 100) out
-                else resultJson.take(MAX_TOOL_RESULT_CHARS) + "\n$note"
+                return if (out.length <= maxChars + 100) out
+                else resultJson.take(maxChars) + "\n$note"
             }
         } catch (_: Exception) {
             // Not a JSON object: hard cut below.
         }
-        return resultJson.take(MAX_TOOL_RESULT_CHARS) + "\n$note"
+        return resultJson.take(maxChars) + "\n$note"
     }
 
     /**
@@ -746,6 +763,11 @@ open class ToolRegistry(
                 return if (f.canonicalPath.startsWith(sandboxRoot)) f else null
             }
             if (mode == "save" || mode == "append") {
+                if (file == com.ai.harnessdroid.python.PythonCodeMode.TOOLS_MODULE_FILE) {
+                    return@withContext JSONObject()
+                        .put("error", "'${com.ai.harnessdroid.python.PythonCodeMode.TOOLS_MODULE_FILE}' is reserved for auto-generated tool bindings; save your plan to another file (e.g. 'plans/plan.py').")
+                        .toString()
+                }
                 if (code.isEmpty()) {
                     return@withContext JSONObject()
                         .put("error", "mode='$mode' requires 'code' (the source to write).")

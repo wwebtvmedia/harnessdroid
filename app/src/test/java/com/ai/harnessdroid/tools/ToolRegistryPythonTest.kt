@@ -112,4 +112,22 @@ class ToolRegistryPythonTest {
         assertFalse(out.optBoolean("ok"))
         assertTrue(out.getString("error").contains("does not exist"))
     }
+
+    @Test
+    fun saveCannotOverwriteReservedToolsModule() = runBlocking {
+        val out = run(registry(FakeEngine(tmpDir())), """{"mode":"save","file":"tools.py","code":"x=1"}""")
+        assertFalse(out.optBoolean("ok"))
+        assertTrue(out.getString("error").contains("reserved"))
+    }
+
+    @Test
+    fun executeToolForVmAllowsLargerCapThanLlmCap() = runBlocking {
+        val reg = registry(null)
+        val bigPayload = JSONObject().put("data", "a".repeat(10_000)).toString()
+        val llmCapped = reg.enforceToolResultLimit("mcp_tool", bigPayload)
+        val vmCapped = reg.enforceToolResultLimit("mcp_tool", bigPayload, maxChars = 16_384)
+        assertTrue("LLM cap should truncate 10k payload", llmCapped.contains("Output truncated"))
+        assertFalse("VM cap (16k) should preserve 10k payload intact", vmCapped.contains("Output truncated"))
+        assertEquals(bigPayload, vmCapped)
+    }
 }

@@ -14,10 +14,10 @@ android {
         applicationId = "com.ai.harnessdroid"
         minSdk = 26
         targetSdk = 36
-        // 26: 25 was consumed by the first Play upload of 1.2.17 (arm64+x86_64
-        // only) before the all-ABI rebuild — version codes are unique for life.
-        versionCode = 26
-        versionName = "1.2.17"
+        // 27: 1.2.18 adds Python Code Mode (auto-generated tools.py bindings,
+        // compact local prompts, repair retry) and LLMProvider v2.4 AIDL sync.
+        versionCode = 27
+        versionName = "1.2.18"
 
         // The Python VM ships for ALL device ABIs: dropping armeabi-v7a/x86 would
         // make the Play Store listing incompatible with devices the previous

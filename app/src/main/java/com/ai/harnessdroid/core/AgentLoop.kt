@@ -5,6 +5,7 @@ import android.util.Log
 import com.ai.harnessdroid.llm.LLMClient
 import com.ai.harnessdroid.memory.ContextEmbedder
 import com.ai.harnessdroid.memory.VectorStore
+import com.ai.harnessdroid.python.PythonCodeMode
 import com.ai.harnessdroid.tools.ToolRegistry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -78,13 +79,19 @@ class AgentLoop(
     }
 
     /** One FSM generation: latent prefix when available, text otherwise. */
-    private suspend fun generateWithContext(latentPrefix: FloatArray?, prompt: String, tag: String): String {
+    private suspend fun generateWithContext(
+        latentPrefix: FloatArray?,
+        prompt: String,
+        tag: String,
+        nPredict: Int = 256,
+        temperature: Float = 0.0f
+    ): String {
         if (latentPrefix != null && latentPrefix.isNotEmpty()) {
             try {
                 val viaEmbd = llmClient.generateFromEmbeddings(
                     vectors = latentPrefix,
                     followupPrompt = prompt,
-                    nPredict = 256
+                    nPredict = nPredict
                 )
                 if (!viaEmbd.isNullOrBlank() && !viaEmbd.startsWith("Error")) {
                     forensicLogger.logEvent("EMBD_CTX_RESPONSE", "$tag answered via embeddings (${latentPrefix.size} floats)")
@@ -96,7 +103,7 @@ class AgentLoop(
             }
             forensicLogger.logEvent("EMBD_FALLBACK_TEXT", "$tag fell back to the text path")
         }
-        return llmClient.generateText(prompt)
+        return llmClient.generateText(prompt, nPredict = nPredict, temperature = temperature)
     }
 
     private fun buildRetrievalQuery(taskInstruction: String, log: List<SessionEvent>): String {
@@ -119,6 +126,7 @@ class AgentLoop(
         forensicLogger.logEvent("LOOP_INIT", "Discovering tools...")
         val toolSchemasRaw = toolRegistry.discoverAndBindTools()
         val toolsArray = try { JSONArray(toolSchemasRaw) } catch (e: Exception) { JSONArray() }
+        toolRegistry.pythonEngine?.syncToolsModule(toolsArray)
 
         // Size the inline-history budget to the ACTIVE model's context window.
         if (configuredMaxContextChars == null) {
@@ -129,15 +137,25 @@ class AgentLoop(
             }
             forensicLogger.logEvent("CONTEXT_BUDGET", "max_inline_chars=$dynamicMaxContextChars")
         }
-        
+        val initialMetrics = llmClient.getEngineMetricsJson()?.also {
+            forensicLogger.logEvent("LLM_METRICS", it.take(400))
+        }
+
         // Harness simplifies the schema for the tiny LLM
-        val toolSummaryList = buildToolSummary(toolsArray)
+        val compactPrompts = MAX_CONTEXT_CHARS <= 8000
+        val toolSummaryList = buildToolSummary(toolsArray, compact = compactPrompts)
 
         // Ask the LLM for the Android capability set that best matches the task before we bind/filter tools.
         // This keeps the search space small, avoids relying on a single fallback tool like web_search,
         // and stays compatible with the intent-filter discovery used by the harness.
         forensicLogger.logEvent("PRE_QUERY_START", "Asking LLM for Android intent-compatible capability hints.")
-        val preQueryPrompt = """
+        val preQueryPrompt = if (compactPrompts) {
+            """
+<SYSTEM>Android capability planner. Return a JSON array of up to 5 short capability names for the task, or []. No prose.</SYSTEM>
+<TASK>$taskInstruction</TASK>
+            """.trimIndent()
+        } else {
+            """
     <SYSTEM>
     You are an Android capability planner. Based ONLY on the user's task instruction, return a compact JSON array of up to 5 capability names that could be satisfied by standard Android intent-filter-compatible apps or services. Use short names like "web_search", "send_email", "open_browser", "dial_phone", "view_file", "assist_user", or "search_local_data". If none fit, return [] . Do not include prose or explanations.
     </SYSTEM>
@@ -145,15 +163,27 @@ class AgentLoop(
     <TASK>
     $taskInstruction
     </TASK>
-    """.trimIndent()
+            """.trimIndent()
+        }
 
-        var preferredToolRaw = try { llmClient.generateText(preQueryPrompt).trim() } catch (e: Exception) { "" }
+        var preferredToolRaw = try { llmClient.generateText(preQueryPrompt, nPredict = if (compactPrompts) 32 else 64).trim() } catch (e: Exception) { "" }
         val capabilityHints = extractCapabilityHints(preferredToolRaw)
         forensicLogger.logEvent("PRE_QUERY_RESPONSE", "LLM capability hints: ${capabilityHints.joinToString()}")
+        if (initialMetrics == null || initialMetrics.contains("\"model_file\":\"none\"")) {
+            llmClient.getEngineMetricsJson()?.let {
+                forensicLogger.logEvent("LLM_METRICS", it.take(400))
+            }
+        }
 
         // Optionally ask the LLM a general clarifying question to optimize context
         forensicLogger.logEvent("GENERAL_QUESTION_START", "Asking LLM if a clarifying question is needed.")
-        val generalQuestionPrompt = """
+        val generalQuestionPrompt = if (compactPrompts) {
+            """
+<SYSTEM>If a missing parameter stops the task from starting, ask one short clarifying question in English. Never ask for the task's answer itself. Otherwise output NO_QUESTION.</SYSTEM>
+<TASK>$taskInstruction</TASK>
+            """.trimIndent()
+        } else {
+            """
     <SYSTEM>
     You are an AI assistant. Given the task below, if you need a short clarifying question to pick the best tool, output that question only, in English. If no clarification is needed, output NO_QUESTION.
 
@@ -166,9 +196,10 @@ class AgentLoop(
     <TASK>
     $taskInstruction
     </TASK>
-    """.trimIndent()
+            """.trimIndent()
+        }
 
-        val generalQuestionResponse: String = try { llmClient.generateText(generalQuestionPrompt).trim() } catch (e: Exception) { "NO_QUESTION" }
+        val generalQuestionResponse: String = try { llmClient.generateText(generalQuestionPrompt, nPredict = if (compactPrompts) 32 else 64).trim() } catch (e: Exception) { "NO_QUESTION" }
         forensicLogger.logEvent("GENERAL_QUESTION_RESPONSE", "LLM asked: $generalQuestionResponse")
         if (!generalQuestionResponse.equals("NO_QUESTION", ignoreCase = true) && generalQuestionResponse.isNotBlank()) {
             // Ask human for clarification via ToolRegistry helper (if available)
@@ -279,9 +310,34 @@ class AgentLoop(
             } catch (e: Exception) {
                 toolsArray
             }
-            val filteredToolSummary = buildToolSummary(filteredToolsArray)
+            val filteredToolSummary = buildToolSummary(filteredToolsArray, compact = compactPrompts)
+            val hasPythonCodeMode = (0 until filteredToolsArray.length()).any {
+                filteredToolsArray.getJSONObject(it).optString("name") == PythonCodeMode.SELF_TOOL
+            }
+            val pythonCodeModeRule = if (hasPythonCodeMode) {
+                "\n- For multi-step loops, filtering, or math with tool outputs, prefer run_python_plan (tools.<name>(...))."
+            } else ""
 
-            val step1Prompt = """
+            val step1Prompt = if (compactPrompts) {
+                val compactRule = if (hasPythonCodeMode) "\n- Loops, filtering, math, or chained calls: use run_python_plan." else ""
+                """
+<SYSTEM>
+Android agent ($osInfo). Tools:
+$filteredToolSummary
+Rules:
+- Device tasks need tool calls. Do not repeat a call that gave the same result or error.$compactRule
+- Output ONE line in English: harness have to use <tool_name> (or NONE if already answered).
+Example: harness have to use launch_app
+</SYSTEM>
+<CONVERSATION_HISTORY>
+$contextStr
+</CONVERSATION_HISTORY>
+<INSTRUCTION>
+Answer: which tool do you choose to use next? Output 'harness have to use <tool_name>' or 'NONE'.
+</INSTRUCTION>
+                """.trimIndent()
+            } else {
+                """
 <SYSTEM>
 You are an AI Agent running on an Android device ($osInfo).
 The harness is able to call different services on your behalf.
@@ -292,7 +348,7 @@ $filteredToolSummary
 
 RULES:
 - You have NO direct perception of this device: you cannot see the screen or any app content on your own. Every task that involves the device (read mail, open an app, search the web, ...) REQUIRES tool calls.
-- Do not repeat a tool call that already returned the same result. Change strategy: to press a visible button, call tap_screen with the CENTER of its [left,top][right,bottom] bounds.
+- Do not repeat a tool call that already returned the same result. Change strategy: to press a visible button, call tap_screen with the CENTER of its [left,top][right,bottom] bounds.$pythonCodeModeRule
 - You must write your step-by-step plan inside a <PLAN> block.
 - As the final line INSIDE your <PLAN> block, you MUST output exactly: harness have to use <tool_name>
 - Output NONE inside the <PLAN> block ONLY when the goal is a pure knowledge or text question that needs no device action at all.
@@ -322,8 +378,8 @@ Based on the conversation history, define your step-by-step plan in a <PLAN> blo
 Then answer: which tool do you choose to use next?
 Output exactly one of these: 'harness have to use <tool_name>' or 'NONE'.
 </INSTRUCTION>
-"""
-.trimIndent()
+                """.trimIndent()
+            }
             
             val toolNameList = (0 until filteredToolsArray.length())
                 .joinToString(", ") { filteredToolsArray.getJSONObject(it).optString("name") }
@@ -337,11 +393,11 @@ Output exactly one of these: 'harness have to use <tool_name>' or 'NONE'.
                 // using it for the rest of the task.
                 val (prompt, hintTool) = buildFocusedPrompt(taskInstruction, sessionLog, toolNameList)
                 focusedHintTool = hintTool
-                rawToolChoice = generateWithContext(latentPrefix, goalText + memoryText + prompt, "FSM_STATE_1_FOCUSED").trim()
+                rawToolChoice = generateWithContext(latentPrefix, goalText + memoryText + prompt, "FSM_STATE_1_FOCUSED", nPredict = if (compactPrompts) 48 else 96).trim()
                 forensicLogger.logEvent("FSM_STATE_1_FOCUSED", "LLM replied: $rawToolChoice")
             } else {
                 forensicLogger.logEvent("FSM_STATE_1", "Asking LLM to pick a tool.")
-                rawToolChoice = generateWithContext(latentPrefix, goalText + memoryText + step1Prompt, "FSM_STATE_1").trim()
+                rawToolChoice = generateWithContext(latentPrefix, goalText + memoryText + step1Prompt, "FSM_STATE_1", nPredict = if (compactPrompts) 48 else 256).trim()
                 forensicLogger.logEvent("FSM_STATE_1_RESPONSE", "LLM replied: $rawToolChoice")
             }
             var toolChoice = rawToolChoice
@@ -370,7 +426,7 @@ Output exactly one of these: 'harness have to use <tool_name>' or 'NONE'.
                     "\n\nYour previous reply did not name a tool from the list. " +
                     "Reply with ONE final line: harness have to use <tool_name>, " +
                     "where <tool_name> is EXACTLY one of the tool names listed above (for example launch_app)."
-                val retryRaw = generateWithContext(latentPrefix, goalText + memoryText + retryPrompt, "FSM_STATE_1_RETRY").trim()
+                val retryRaw = generateWithContext(latentPrefix, goalText + memoryText + retryPrompt, "FSM_STATE_1_RETRY", nPredict = if (compactPrompts) 48 else 128).trim()
                 forensicLogger.logEvent("FSM_STATE_1_RETRY", "LLM replied: $retryRaw")
                 toolChoice = extractToolName(retryRaw, filteredToolsArray, appLaunchedSuccessfully, lastExecutedTool)
 
@@ -379,7 +435,7 @@ Output exactly one of these: 'harness have to use <tool_name>' or 'NONE'.
                     // to the focused prompt and stick with it for the remaining turns.
                     forceFocused = true
                     val (focusedPrompt, hintTool) = buildFocusedPrompt(taskInstruction, sessionLog, toolNameList)
-                    val focusedRaw = generateWithContext(latentPrefix, goalText + memoryText + focusedPrompt, "FSM_STATE_1_FOCUSED").trim()
+                    val focusedRaw = generateWithContext(latentPrefix, goalText + memoryText + focusedPrompt, "FSM_STATE_1_FOCUSED", nPredict = if (compactPrompts) 48 else 96).trim()
                     forensicLogger.logEvent("FSM_STATE_1_FOCUSED", "LLM replied: $focusedRaw")
                     toolChoice = extractToolName(focusedRaw, filteredToolsArray, appLaunchedSuccessfully, lastExecutedTool)
                     if (hintTool != null && toolChoice in INTERACTIVE_TOOLS) {
@@ -424,7 +480,7 @@ Provide the final answer to the user based on the conversation and tool results 
                 }
 
                 forensicLogger.logEvent("FSM_STATE_1B", "Asking LLM for final answer.")
-                finalResult = generateWithContext(latentPrefix, goalText + memoryText + step1bPrompt, "FSM_STATE_1B").trim()
+                finalResult = generateWithContext(latentPrefix, goalText + memoryText + step1bPrompt, "FSM_STATE_1B", nPredict = 192).trim()
                 // Tiny models often ignore the "no plan" rule and echo a <PLAN> block
                 // (or numbered steps) instead of answering. Strip that scaffolding;
                 // if nothing spoken remains, one corrective retry.
@@ -442,7 +498,7 @@ Provide the final answer to the user based on the conversation and tool results 
                         "in the conversation history (names, senders, subjects). " +
                         "No plan, no steps, no tool names, never the word NONE."
                     var retry1b = sanitizeFinalAnswer(
-                        generateWithContext(latentPrefix, goalText + memoryText + retry1bPrompt, "FSM_STATE_1B_RETRY").trim()
+                        generateWithContext(latentPrefix, goalText + memoryText + retry1bPrompt, "FSM_STATE_1B_RETRY", nPredict = 128).trim()
                     )
                     if (retry1b.isNoneEcho()) retry1b = ""
                     if (retry1b.isNotBlank()) {
@@ -456,9 +512,75 @@ Provide the final answer to the user based on the conversation and tool results 
                 break
             }
             
-            // FSM STATE 2: Argument Extraction
+            // FSM STATE 2: Argument Extraction (or Python Code Mode generation)
             val toolSchema = getToolSchema(toolChoice, toolsArray)
-            val step2Prompt = """
+            val isPythonCodeMode = toolChoice == PythonCodeMode.SELF_TOOL
+            val lastPythonError = if (isPythonCodeMode) {
+                sessionLog.lastOrNull { it.role == "tool" && it.toolName == PythonCodeMode.SELF_TOOL }
+                    ?.content
+                    ?.takeIf { it.contains("\"ok\":false") }
+                    ?.take(260)
+            } else null
+            val pythonFixBlock = if (lastPythonError != null) {
+                "\n\n" + """
+<FIX_ERROR>
+Previous attempt failed: $lastPythonError
+Do NOT repeat that code. Fix the bug, never redefine Python builtins (sum, len, list, dict, max, min), and call print(...) with the result.
+</FIX_ERROR>
+                """.trimIndent()
+            } else ""
+            val step2Temperature = if (lastPythonError != null) 0.35f else 0.0f
+            val step2Prompt = if (isPythonCodeMode) {
+                val compactStubs = MAX_CONTEXT_CHARS <= 8000
+                val stubBudget = if (compactStubs) 380 else (MAX_CONTEXT_CHARS / 2).coerceIn(1200, 3500)
+                val pythonApiStubs = PythonCodeMode.renderPromptStubs(
+                    filteredToolsArray,
+                    maxChars = stubBudget,
+                    compact = compactStubs
+                )
+                if (compactStubs) {
+                    """
+<CONVERSATION_HISTORY>
+$contextStr
+</CONVERSATION_HISTORY>
+
+<PYTHON_API>
+$pythonApiStubs
+</PYTHON_API>$pythonFixBlock
+
+<INSTRUCTION>
+Task: $taskInstruction
+Write ONLY executable Python code (inside ```python ... ```) and call print(...) with the answer.
+Do not redefine builtins (sum, len, list, dict, max, min). No comments repeating the API, no prose.
+</INSTRUCTION>
+
+<OUTPUT>
+```python
+                    """.trimIndent()
+                } else {
+                    """
+<CONVERSATION_HISTORY>
+$contextStr
+</CONVERSATION_HISTORY>
+
+<PYTHON_API>
+$pythonApiStubs
+</PYTHON_API>$pythonFixBlock
+
+<INSTRUCTION>
+Task: $taskInstruction
+Write ONLY the executable Python code to complete the task and print() the result.
+- If device tools are needed, call `tools.<name>(...)` (pre-imported) or `call_tool(name, args)`.
+- Do not redefine Python builtins (sum, len, list, dict, max, min).
+- Reply ONLY with a single ```python ... ``` code block (never copy the API list above, no extra prose).
+- Only if saving/appending/running a named file, reply with JSON matching: {"mode":"save|append|run","file":"path.py","code":"...","timeout_seconds":15}
+</INSTRUCTION>
+
+<OUTPUT>
+                    """.trimIndent()
+                }
+            } else {
+                """
 <CONVERSATION_HISTORY>
 $contextStr
 </CONVERSATION_HISTORY>
@@ -473,11 +595,28 @@ Do NOT output any other text or explanation.
 </INSTRUCTION>
 
 <OUTPUT>
-            """.trimIndent()
-            
-            forensicLogger.logEvent("FSM_STATE_2", "Asking LLM to generate arguments for $toolChoice.")
-            val argsResponse = generateWithContext(latentPrefix, goalText + memoryText + step2Prompt, "FSM_STATE_2").trim()
-            val arguments = cleanJson(argsResponse)
+                """.trimIndent()
+            }
+
+            forensicLogger.logEvent(
+                "FSM_STATE_2",
+                if (isPythonCodeMode) {
+                    if (lastPythonError != null) "Asking LLM to repair Python Code Mode program for $toolChoice (temp=$step2Temperature)."
+                    else "Asking LLM to write Python Code Mode program for $toolChoice."
+                } else "Asking LLM to generate arguments for $toolChoice."
+            )
+            val argsResponse = generateWithContext(
+                latentPrefix,
+                goalText + memoryText + step2Prompt,
+                "FSM_STATE_2",
+                nPredict = if (isPythonCodeMode) 180 else 192,
+                temperature = step2Temperature
+            ).trim()
+            val arguments = if (isPythonCodeMode) {
+                PythonCodeMode.extractPythonArgs(argsResponse)
+            } else {
+                cleanJson(argsResponse)
+            }
             
             forensicLogger.logEvent("PLAN_TOOL_CALL", "Executing '$toolChoice' with args: $arguments")
             sessionLog.add(SessionEvent("assistant", "Calling tool: $toolChoice with $arguments"))
@@ -549,13 +688,15 @@ Do NOT output any other text or explanation.
         return@withContext finalResult
     }
 
-    private fun buildToolSummary(toolsArray: JSONArray): String {
+    private fun buildToolSummary(toolsArray: JSONArray, compact: Boolean = false): String {
         val sb = StringBuilder()
         sb.append("- NONE: Select this if you have the final answer and do not need a tool.\n")
+        val maxDesc = if (compact) 36 else Int.MAX_VALUE
         for (i in 0 until toolsArray.length()) {
             val tool = toolsArray.getJSONObject(i)
             val name = tool.optString("name")
-            val desc = tool.optString("description")
+            val rawDesc = tool.optString("description").replace(Regex("\\s+"), " ").trim()
+            val desc = if (rawDesc.length > maxDesc) rawDesc.take(maxDesc - 1).trimEnd() + "…" else rawDesc
             sb.append("- $name: $desc\n")
         }
         return sb.toString()

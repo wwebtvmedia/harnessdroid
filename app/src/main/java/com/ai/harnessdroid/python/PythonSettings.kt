@@ -36,6 +36,15 @@ object PythonSettings {
 
     const val MAX_SOURCE_CHARS_DEFAULT = 20_000
 
+    /**
+     * Bounds on a single nested tool result delivered into the MicroPython VM.
+     * Larger than the LLM's 6000-char context cap so Python Code Mode can
+     * filter/paginate large payloads and print() only the distilled answer,
+     * yet bounded so a single huge dump cannot OOM a small MicroPython heap.
+     */
+    const val VM_TOOL_RESULT_MIN_CHARS = 6_000
+    const val VM_TOOL_RESULT_MAX_CHARS = 32_768
+
     private val heapKbOverride: Int?
         get() = (System.getProperty("HARNESS_PYTHON_HEAP_KB")
             ?: System.getenv("HARNESS_PYTHON_HEAP_KB"))?.toIntOrNull()
@@ -80,4 +89,13 @@ object PythonSettings {
 
     fun effectiveMaxSourceChars(): Int =
         (maxSourceCharsOverride ?: MAX_SOURCE_CHARS_DEFAULT).coerceIn(1000, 200_000)
+
+    /**
+     * Max chars a nested tool call inside the Python VM may receive: a quarter
+     * of the VM heap, clamped to [VM_TOOL_RESULT_MIN_CHARS]..[VM_TOOL_RESULT_MAX_CHARS].
+     */
+    fun effectiveVmToolResultChars(heapKb: Int): Int {
+        val heapQuarter = (heapKb.coerceAtLeast(0) * 1024) / 4
+        return heapQuarter.coerceIn(VM_TOOL_RESULT_MIN_CHARS, VM_TOOL_RESULT_MAX_CHARS)
+    }
 }

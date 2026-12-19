@@ -26,6 +26,14 @@ object MicropythonBridge {
     @Volatile
     var forensicLogger: ForensicLogger? = null
 
+    /**
+     * Heap-bounded max chars returned to nested VM tool calls (wired by
+     * PythonEngine at boot). The outer run_python_plan stdout still passes
+     * through ToolRegistry's LLM context cap.
+     */
+    @Volatile
+    var maxToolResultChars: Int = PythonSettings.VM_TOOL_RESULT_MIN_CHARS
+
     /** JNI up-call: [name]/[args] are raw UTF-8, returns raw UTF-8 JSON. */
     @JvmStatic
     fun callTool(name: ByteArray, args: ByteArray): ByteArray {
@@ -38,10 +46,11 @@ object MicropythonBridge {
         if (toolName == SELF_TOOL) {
             return errorJson("run_python_plan cannot be nested inside a running plan")
         }
+        val limit = maxToolResultChars
         val result = runBlocking {
             withContext(Dispatchers.IO) {
                 try {
-                    registry.executeTool(toolName, jsonArgs)
+                    registry.executeToolForVm(toolName, jsonArgs, limit)
                 } catch (e: Exception) {
                     "{\"error\":\"tool '$toolName' failed: ${e.message?.replace("\"", "'")}\"}"
                 }

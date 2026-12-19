@@ -177,7 +177,29 @@ Configuration requise : Android 13+ recommandé pour de meilleures performances 
 
 ---
 
-## Notes de version 1.2.17 (champ « What's new » / Actualités) — prêt à coller
+## Notes de version 1.2.18 (champ « What's new » / Actualités) — prêt à coller
+
+### Anglais (en-US), 434 caractères (max 500)
+
+```
+New in 1.2.18:
+• Python Code Mode: auto-generated tools.py bindings let the agent call device & MCP tools as Python functions (tools.<name>(...)) with search_tools and describe_tool.
+• Heap-bounded larger tool payloads inside the Python VM and write protection for tools.py.
+• Faster compact prompts for local 2048-context models, Python error-repair retries, and LLMProvider v2.4 AIDL support.
+• Bug fixes and stability improvements.
+```
+
+### Français (fr-FR), 423 caractères (max 500)
+
+```
+Nouveautés 1.2.18 :
+• Python Code Mode : module tools.py auto-généré pour appeler les outils appareil et MCP en Python (tools.<nom>(...)) avec recherche dynamique.
+• Résultats d'outils plus larges (bornés par la heap) dans la VM Python et protection de tools.py.
+• Prompts compacts plus rapides pour modèles locaux 2048 tokens, reprise sur erreur Python et support AIDL LLMProvider v2.4.
+• Correctifs et gains de stabilité.
+```
+
+## Notes de version 1.2.17 (archivées)
 
 Actualisées pour le bundle versionCode 26 : la version embarque aussi le mode
 autonome (anneau fermé But & Mission) ajouté après la première préparation.
