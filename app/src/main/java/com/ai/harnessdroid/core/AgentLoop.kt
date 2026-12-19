@@ -314,12 +314,28 @@ class AgentLoop(
             val hasPythonCodeMode = (0 until filteredToolsArray.length()).any {
                 filteredToolsArray.getJSONObject(it).optString("name") == PythonCodeMode.SELF_TOOL
             }
+            val lastPythonOutput = if (lastExecutedTool == PythonCodeMode.SELF_TOOL) {
+                extractSuccessfulPythonOutput(
+                    sessionLog.lastOrNull { it.role == "tool" && it.toolName == PythonCodeMode.SELF_TOOL }?.content
+                )
+            } else null
             val pythonCodeModeRule = if (hasPythonCodeMode) {
                 "\n- For multi-step loops, filtering, or math with tool outputs, prefer run_python_plan (tools.<name>(...))."
             } else ""
 
             val step1Prompt = if (compactPrompts) {
-                val compactRule = if (hasPythonCodeMode) "\n- Loops, filtering, math, or chained calls: use run_python_plan." else ""
+                val compactRule = when {
+                    lastPythonOutput != null ->
+                        "\n- run_python_plan ALREADY succeeded with output: ${lastPythonOutput.take(120)}. If that answers the task, output: NONE"
+                    hasPythonCodeMode ->
+                        "\n- Loops, filtering, math, or chained calls: use run_python_plan."
+                    else -> ""
+                }
+                val compactQuestion = if (lastPythonOutput != null) {
+                    "Answer: which tool do you choose to use next? Output 'NONE' if the result above answers the task, or 'harness have to use <tool_name>'."
+                } else {
+                    "Answer: which tool do you choose to use next? Output 'harness have to use <tool_name>' or 'NONE'."
+                }
                 """
 <SYSTEM>
 Android agent ($osInfo). Tools:
@@ -333,7 +349,7 @@ Example: harness have to use launch_app
 $contextStr
 </CONVERSATION_HISTORY>
 <INSTRUCTION>
-Answer: which tool do you choose to use next? Output 'harness have to use <tool_name>' or 'NONE'.
+$compactQuestion
 </INSTRUCTION>
                 """.trimIndent()
             } else {
@@ -452,6 +468,22 @@ Output exactly one of these: 'harness have to use <tool_name>' or 'NONE'.
                     // 0.5B model into echoing tags ("The final answer is NONE.");
                     // the focused variant answers from the last tool result alone.
                     buildFocusedAnswerPrompt(taskInstruction, sessionLog)
+                } else if (compactPrompts) {
+                    // Compact final-answer prompt omits the verbose tool list
+                    // while keeping contextStr (preserves embedding elision).
+                    """
+<SYSTEM>
+Android agent ($osInfo). Answer the user directly in 1-2 plain English sentences using the facts from the conversation and tool results. No plan, no tool names, never NONE.
+</SYSTEM>
+<CONVERSATION_HISTORY>
+$contextStr
+</CONVERSATION_HISTORY>
+<INSTRUCTION>
+Task: $taskInstruction
+Provide the final answer now.
+</INSTRUCTION>
+<OUTPUT>
+                    """.trimIndent()
                 } else {
                     """
 <SYSTEM>
@@ -480,7 +512,12 @@ Provide the final answer to the user based on the conversation and tool results 
                 }
 
                 forensicLogger.logEvent("FSM_STATE_1B", "Asking LLM for final answer.")
-                finalResult = generateWithContext(latentPrefix, goalText + memoryText + step1bPrompt, "FSM_STATE_1B", nPredict = 192).trim()
+                finalResult = generateWithContext(
+                    latentPrefix,
+                    goalText + memoryText + step1bPrompt,
+                    "FSM_STATE_1B",
+                    nPredict = if (compactPrompts) 96 else 192
+                ).trim()
                 // Tiny models often ignore the "no plan" rule and echo a <PLAN> block
                 // (or numbered steps) instead of answering. Strip that scaffolding;
                 // if nothing spoken remains, one corrective retry.
@@ -617,6 +654,39 @@ Do NOT output any other text or explanation.
             } else {
                 cleanJson(argsResponse)
             }
+
+            if (isPythonCodeMode) {
+                val extractedCode = try { JSONObject(arguments).optString("code", "") } catch (_: Exception) { "" }
+                val isPromptEcho = PythonCodeMode.looksLikePromptEcho(extractedCode)
+                val isOutputEcho = lastPythonOutput != null && extractedCode.trim() == lastPythonOutput.trim()
+                if (isPromptEcho || isOutputEcho) {
+                    if (lastPythonOutput != null) {
+                        val reason = if (isPromptEcho) "prompt echo" else "literal output echo"
+                        forensicLogger.logEvent("PYTHON_REPEAT_GUARD", "Skipping redundant $reason after successful run_python_plan output; synthesizing final answer.")
+                        val answerPrompt = buildFocusedAnswerPrompt(taskInstruction, sessionLog)
+                        var synthesized = sanitizeFinalAnswer(
+                            generateWithContext(latentPrefix, goalText + memoryText + answerPrompt, "FSM_STATE_1B", nPredict = if (compactPrompts) 96 else 192).trim()
+                        )
+                        if (synthesized.isNoneEcho() || synthesized.isBlank()) {
+                            synthesized = "The result is $lastPythonOutput."
+                        }
+                        finalResult = synthesized
+                        sessionLog.add(SessionEvent("assistant", finalResult))
+                        sessionPersistence.flushLog(sessionLog)
+                        break
+                    } else if (isPromptEcho) {
+                        forensicLogger.logEvent("PYTHON_ECHO_REJECTED", "Skipped executing echoed prompt text (${extractedCode.length} chars)")
+                        val errJson = JSONObject()
+                            .put("ok", false)
+                            .put("error", "Prompt text echoed instead of Python code. Output ONLY executable Python code.")
+                            .toString()
+                        sessionLog.add(SessionEvent("tool", errJson, toolName = toolChoice))
+                        sessionPersistence.flushLog(sessionLog)
+                        goalStack.recordTurn(toolChoice, false, errJson)
+                        continue
+                    }
+                }
+            }
             
             forensicLogger.logEvent("PLAN_TOOL_CALL", "Executing '$toolChoice' with args: $arguments")
             sessionLog.add(SessionEvent("assistant", "Calling tool: $toolChoice with $arguments"))
@@ -686,6 +756,17 @@ Do NOT output any other text or explanation.
         }
 
         return@withContext finalResult
+    }
+
+    private fun extractSuccessfulPythonOutput(toolJson: String?): String? {
+        if (toolJson.isNullOrBlank()) return null
+        return try {
+            val obj = JSONObject(toolJson)
+            if (!obj.optBoolean("ok", false)) return null
+            obj.optString("output", "").trim().takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun buildToolSummary(toolsArray: JSONArray, compact: Boolean = false): String {

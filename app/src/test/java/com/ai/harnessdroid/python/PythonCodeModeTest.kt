@@ -320,4 +320,76 @@ class PythonCodeModeTest {
         assertTrue(state2Calls[1].first.contains("unsupported types for __add__"))
         assertTrue("Retry should use non-zero temperature, got ${state2Calls[1].third}", state2Calls[1].third > 0.0f)
     }
+
+    @Test
+    fun looksLikePromptEchoDetectsScaffoldWithoutFlaggingNormalPython() {
+        assertTrue(PythonCodeMode.looksLikePromptEcho("Pre-imported `tools` module (each call returns a dict): tools.get_os_info()\n</PYTHON_API>"))
+        assertTrue(PythonCodeMode.looksLikePromptEcho("<INSTRUCTION>\nTask: sum 1 to 10\nWrite ONLY executable Python code"))
+        assertFalse(PythonCodeMode.looksLikePromptEcho("def total():\n    return sum(range(1, 11))\nprint(total())"))
+        assertFalse(PythonCodeMode.looksLikePromptEcho("res = tools.get_os_info()\nprint(res.get('model'))"))
+    }
+
+    @Test
+    fun agentLoopRejectsPromptEchoBeforeAndAfterSuccessfulPythonRun() = runBlocking {
+        val tmp = File(System.getProperty("java.io.tmpdir"), "hd_codemode_echo_test").apply {
+            deleteRecursively()
+            mkdirs()
+        }
+        val executedSources = mutableListOf<String>()
+        val fakeEngine = object : PythonEngine(null, ForensicLogger(null), null) {
+            override val sandboxDir: File = tmp
+            override fun start(): Boolean = true
+            override suspend fun exec(source: String, name: String, timeoutOverrideMs: Int?): ExecResult {
+                executedSources.add(source)
+                return ExecResult(true, "55\n", null)
+            }
+        }
+        val registry = object : ToolRegistry(null, null) {
+            override suspend fun discoverAndBindTools(): String {
+                val schemas = sampleSchemas()
+                pythonEngine?.syncToolsModule(schemas)
+                return schemas.toString()
+            }
+        }.also { it.pythonEngine = fakeEngine }
+
+        var state2Count = 0
+        var sawAlreadySucceededHint = false
+        val state2Temps = mutableListOf<Float>()
+        val mockLlm = object : LLMClient(null) {
+            override suspend fun generateText(prompt: String, nPredict: Int, temperature: Float): String = when {
+                prompt.contains("Android capability planner") -> "[]"
+                prompt.contains("clarifying question") -> "NO_QUESTION"
+                prompt.contains("which tool do you choose") -> {
+                    if (prompt.contains("ALREADY succeeded with output: 55")) {
+                        sawAlreadySucceededHint = true
+                    }
+                    "harness have to use run_python_plan"
+                }
+                prompt.contains("<PYTHON_API>") -> {
+                    state2Count++
+                    state2Temps.add(temperature)
+                    when (state2Count) {
+                        1 -> "Pre-imported `tools` module (each call returns a dict): tools.get_os_info()\n</PYTHON_API>"
+                        2 -> "```python\nprint(sum(range(1, 11)))\n```"
+                        else -> "Pre-imported `tools` module (each call returns a dict): tools.get_os_info()\n</PYTHON_API>\n<INSTRUCTION>"
+                    }
+                }
+                else -> "The sum is 55."
+            }
+        }
+
+        val persistence = object : SessionPersistence(null, "codemode_echo_test") {
+            override suspend fun flushLog(log: List<SessionEvent>) {}
+            override suspend fun loadLog(): MutableList<SessionEvent> = mutableListOf()
+        }
+        val loop = AgentLoop(mockLlm, registry, persistence, ForensicLogger(null))
+        val answer = loop.runTask("Sum 1 to 10 in Python", maxTurns = 5)
+
+        assertTrue("Expected final answer to contain 55, got: $answer", answer.contains("55"))
+        // Only the valid Python program executed; neither echoed prompt hit MicroPython.
+        assertEquals(listOf("print(sum(range(1, 11)))"), executedSources)
+        assertEquals(0.0f, state2Temps[0], 0.001f)
+        assertTrue("Expected retry temperature > 0 after rejected echo", state2Temps[1] > 0.0f)
+        assertTrue("Expected compact step1 prompt to surface successful output", sawAlreadySucceededHint)
+    }
 }

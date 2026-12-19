@@ -41,6 +41,26 @@ object PythonCodeMode {
 
     private val PYTHON_ARG_KEYS = setOf("code", "mode", "file", "timeout_seconds")
 
+    private val PROMPT_ECHO_MARKERS = listOf(
+        "<PYTHON_API>",
+        "</PYTHON_API>",
+        "<INSTRUCTION>",
+        "</INSTRUCTION>",
+        "Pre-imported `tools` module",
+        "Write ONLY executable Python code",
+        "Reply ONLY with the executable Python code"
+    )
+
+    /**
+     * True when extracted "code" is actually echoed prompt scaffolding from a
+     * small model rather than executable Python source.
+     */
+    fun looksLikePromptEcho(code: String): Boolean {
+        val trimmed = code.trim()
+        if (trimmed.isEmpty()) return false
+        return PROMPT_ECHO_MARKERS.any { trimmed.contains(it, ignoreCase = true) }
+    }
+
     internal data class ParamSpec(
         val rawName: String,
         val pyName: String,
